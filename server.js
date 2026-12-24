@@ -5,7 +5,7 @@ const app = express();
 const PORT = 3000;
 
 // 将此处替换为你想要代理的目标站点（确保你有权限访问）
-const TARGET_URL = 'https://example.com';
+const TARGET_URL = 'https://eaglercraft.com';
 
 app.use(
   '/proxy',
