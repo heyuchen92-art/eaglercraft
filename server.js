@@ -6,7 +6,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 // 替换为你实际要代理的目标站点
-const TARGET_URL = 'https://eaglercraft';
+const TARGET_URL = 'https://eaglercraft.com';
 
 app.use(
   '/',
