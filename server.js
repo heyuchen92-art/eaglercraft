@@ -23,7 +23,7 @@ const CURSOR_CANDIDATES = [
   'cursor.cur',
   'cursor.jpg',
   'cursor.jpeg',
-  'images (18).jpeg',
+  'images.jpeg',
 ];
 
 function findCursorFile() {
