@@ -45,7 +45,7 @@ function isPrivateIp(ip) {
 }
 
 function normalizeUrl(raw) {
-  const trimmed = (raw || '').trim();
+  const trimmed = (typeof raw === 'string' ? raw : '').trim();
   if (!trimmed) throw new Error('请输入目标网址');
   const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   return new URL(withProto).toString();
@@ -136,7 +136,7 @@ function decodeHtml(buffer, contentType) {
 function rewriteHtml(html, targetUrl) {
   const $ = cheerio.load(html);
 
-  // 如果存在 <base>，先以其作为相对路径基准，再移除它避免冲突
+  // 如果存在 <base>，先以其作为相对路径基准，再移除避免冲突
   let effectiveBase = targetUrl;
   const baseHref = $('base[href]').first().attr('href');
   if (baseHref) {
@@ -146,7 +146,7 @@ function rewriteHtml(html, targetUrl) {
   }
   $('base').remove();
 
-  // 更新 meta charset 与处理 CSP/meta refresh
+  // 更新 meta charset 与处理 CSP / meta refresh
   $('meta[charset]').attr('charset', 'utf-8');
   $('meta[http-equiv]').each((_, el) => {
     const equiv = ($(el).attr('http-equiv') || '').toLowerCase();
@@ -166,12 +166,24 @@ function rewriteHtml(html, targetUrl) {
     }
   });
 
-  // 重写常见 URL 属性
+  // 重写跳转链接：保持走代理并在新标签页打开（跳过 # 锚点和 javascript:/mailto: 等）
+  $('a[href], area[href]').each((_, el) => {
+    const val = $(el).attr('href');
+    if (!val) return;
+    const rewritten = toProxyUrl(val, effectiveBase);
+    $(el).attr('href', rewritten);
+    if (typeof rewritten === 'string' && rewritten.startsWith(PROXY_PREFIX)) {
+      $(el).attr('target', '_blank').attr('rel', 'noopener');
+    }
+  });
+
+  // 重写其它常见资源和表单 URL 属性
   const urlAttrs = [
-    ['a[href], area[href], link[href]', 'href'],
+    ['link[href]', 'href'],
     ['img[src], script[src], iframe[src], source[src], audio[src], video[src], embed[src]', 'src'],
     ['object[data]', 'data'],
     ['form[action]', 'action'],
+    ['button[formaction], input[formaction]', 'formaction'],
     ['img[data-src], source[data-src]', 'data-src'],
     ['video[poster]', 'poster'],
   ];
@@ -182,6 +194,13 @@ function rewriteHtml(html, targetUrl) {
       if (val) $(el).attr(attr, toProxyUrl(val, effectiveBase));
     });
   }
+
+  // 没有 action 属性的表单默认提交到当前被代理地址
+  $('form').each((_, el) => {
+    if (!$(el).attr('action')) {
+      $(el).attr('action', toProxyUrl(effectiveBase, effectiveBase));
+    }
+  });
 
   // 重写 srcset
   $('img[srcset], source[srcset]').each((_, el) => {
@@ -202,18 +221,23 @@ function rewriteHtml(html, targetUrl) {
     if (css) $(el).text(rewriteCss(css, effectiveBase));
   });
 
-  // 注入轻量脚本，拦截动态 fetch / XHR / window.open 以及 GET 表单提交
+  // 注入前端拦截脚本：保证动态生成的链接、fetch/XHR、window.open、表单及 history 跳转都继续走代理
   const safeBaseJson = JSON.stringify(effectiveBase).replace(/</g, '\\u003c');
   const injectScript = `<script>
 (function() {
   var BASE = ${safeBaseJson};
   var PREFIX = '${PROXY_PREFIX}';
+  var ORIGIN_PREFIX = window.location.origin + PREFIX;
 
   function wrap(u) {
     if (u == null) return u;
     var s = String(u).trim();
-    if (!s || s.startsWith('#') || s.startsWith(PREFIX) || /^(javascript|mailto|tel|data|blob):/i.test(s)) {
+    if (!s || s.startsWith('#') || /^(javascript|mailto|tel|data|blob):/i.test(s)) {
       return u;
+    }
+    if (s.startsWith(PREFIX)) return s;
+    if (s.startsWith(ORIGIN_PREFIX)) {
+      return s.slice(window.location.origin.length);
     }
     try {
       var abs = new URL(s, BASE).toString();
@@ -224,6 +248,93 @@ function rewriteHtml(html, targetUrl) {
     return u;
   }
 
+  function unwrap(s) {
+    if (!s) return s;
+    var str = String(s).trim();
+    if (str.startsWith(ORIGIN_PREFIX)) {
+      str = str.slice(window.location.origin.length);
+    }
+    if (str.startsWith(PREFIX)) {
+      try {
+        return decodeURIComponent(str.slice(PREFIX.length));
+      } catch (e) {}
+    }
+    return str;
+  }
+
+  function patchLinkEl(el) {
+    if (!el || el.nodeType !== 1 || !el.getAttribute) return;
+    var tag = (el.tagName || '').toUpperCase();
+    if (tag === 'A' || tag === 'AREA') {
+      var raw = el.getAttribute('href');
+      if (!raw) return;
+      var wrapped = wrap(raw);
+      if (wrapped && wrapped !== raw) {
+        el.setAttribute('href', wrapped);
+      }
+      if (typeof wrapped === 'string' && wrapped.startsWith(PREFIX)) {
+        if (el.getAttribute('target') !== '_blank') el.setAttribute('target', '_blank');
+        if (el.getAttribute('rel') !== 'noopener') el.setAttribute('rel', 'noopener');
+      }
+    } else if (tag === 'FORM') {
+      var action = el.getAttribute('action');
+      if (action) {
+        var wAction = wrap(action);
+        if (wAction && wAction !== action) el.setAttribute('action', wAction);
+      } else {
+        el.setAttribute('action', wrap(BASE));
+      }
+    } else if (tag === 'BUTTON' || tag === 'INPUT') {
+      var fa = el.getAttribute('formaction');
+      if (fa) {
+        var wFa = wrap(fa);
+        if (wFa && wFa !== fa) el.setAttribute('formaction', wFa);
+      }
+    }
+  }
+
+  function scanNode(node) {
+    if (!node || node.nodeType !== 1) return;
+    patchLinkEl(node);
+    if (node.querySelectorAll) {
+      var els = node.querySelectorAll('a[href], area[href], form, button[formaction], input[formaction]');
+      for (var i = 0; i < els.length; i++) patchLinkEl(els[i]);
+    }
+  }
+
+  // 监听动态新增或修改的链接/表单
+  if (window.MutationObserver && document.documentElement) {
+    var observer = new MutationObserver(function(mutations) {
+      for (var i = 0; i < mutations.length; i++) {
+        var m = mutations[i];
+        if (m.type === 'attributes') {
+          patchLinkEl(m.target);
+        } else if (m.type === 'childList') {
+          for (var j = 0; j < m.addedNodes.length; j++) {
+            scanNode(m.addedNodes[j]);
+          }
+        }
+      }
+    });
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['href', 'action', 'formaction']
+    });
+  }
+
+  // 点击及中键点击时再兜底修正一次，保证一定走代理并在新标签页打开
+  function onLinkClick(e) {
+    var target = e.target;
+    if (!target || !target.closest) return;
+    var link = target.closest('a[href], area[href]');
+    if (link) patchLinkEl(link);
+  }
+  document.addEventListener('click', onLinkClick, true);
+  document.addEventListener('auxclick', onLinkClick, true);
+
+  // 拦截 fetch
   var origFetch = window.fetch;
   if (origFetch) {
     window.fetch = function(input, init) {
@@ -242,6 +353,7 @@ function rewriteHtml(html, targetUrl) {
     };
   }
 
+  // 拦截 XMLHttpRequest
   var origOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function(method, url) {
     var args = Array.prototype.slice.call(arguments);
@@ -249,31 +361,62 @@ function rewriteHtml(html, targetUrl) {
     return origOpen.apply(this, args);
   };
 
+  // 拦截 window.open
   var origWinOpen = window.open;
   window.open = function(url, target, features) {
-    return origWinOpen.call(this, wrap(url), target, features);
+    var u = (url == null || url === '' || url === 'about:blank') ? url : wrap(url);
+    return origWinOpen.call(this, u, target, features);
   };
 
+  // 拦截 history.pushState / replaceState，避免地址栏脱离 /proxy 导致相对路径失效
+  if (window.history) {
+    ['pushState', 'replaceState'].forEach(function(fnName) {
+      var origFn = window.history[fnName];
+      if (!origFn) return;
+      window.history[fnName] = function(state, title, url) {
+        var nextUrl = (url == null || url === '') ? url : wrap(url);
+        return origFn.call(this, state, title, nextUrl);
+      };
+    });
+  }
+
+  // 拦截表单提交（GET / POST 及 formaction）
   document.addEventListener('submit', function(e) {
     var form = e.target;
     if (!form || form.tagName !== 'FORM') return;
-    var method = (form.getAttribute('method') || 'GET').toUpperCase();
-    if (method !== 'GET') return;
-    e.preventDefault();
-    var action = form.getAttribute('action') || BASE;
-    if (action.startsWith(PREFIX)) {
-      try {
-        action = decodeURIComponent(action.slice(PREFIX.length));
-      } catch (err) {}
+    var submitter = e.submitter;
+    var method = ((submitter && submitter.getAttribute('formmethod')) || form.getAttribute('method') || 'GET').toUpperCase();
+    var rawAction = (submitter && submitter.getAttribute('formaction')) || form.getAttribute('action') || BASE;
+    var formTarget = (submitter && submitter.getAttribute('formtarget')) || form.getAttribute('target') || '';
+
+    if (method !== 'GET') {
+      var wrappedAction = wrap(rawAction);
+      if (submitter && submitter.hasAttribute('formaction')) {
+        submitter.setAttribute('formaction', wrappedAction);
+      } else {
+        form.setAttribute('action', wrappedAction);
+      }
+      return;
     }
+
+    e.preventDefault();
+    var actionUrl = unwrap(rawAction);
     try {
-      var target = new URL(action, BASE);
+      var target = new URL(actionUrl, BASE);
       target.search = '';
       var fd = new FormData(form);
+      if (submitter && submitter.name) {
+        fd.append(submitter.name, submitter.value || '');
+      }
       fd.forEach(function(val, key) {
         target.searchParams.append(key, String(val));
       });
-      window.location.href = PREFIX + encodeURIComponent(target.toString());
+      var finalUrl = PREFIX + encodeURIComponent(target.toString());
+      if (formTarget === '_blank') {
+        window.open(finalUrl, '_blank', 'noopener');
+      } else {
+        window.location.href = finalUrl;
+      }
     } catch (err) {}
   }, true);
 })();
@@ -288,7 +431,7 @@ function rewriteHtml(html, targetUrl) {
   return $.html();
 }
 
-// 首页输入界面
+// 首页输入界面（在新标签页打开代理结果）
 app.get('/', (req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(`<!DOCTYPE html>
@@ -347,8 +490,8 @@ app.get('/', (req, res) => {
 <body>
   <div class="card">
     <h1>简易网页代理</h1>
-    <p>输入要访问的网址，将通过服务器代理转发并打开。</p>
-    <form action="/proxy" method="GET">
+    <p>输入要访问的网址，将在新标签页通过服务器代理打开。</p>
+    <form action="/proxy" method="GET" target="_blank" rel="noopener">
       <input type="text" name="url" placeholder="例如: https://example.com" required autofocus />
       <button type="submit">访问</button>
     </form>
@@ -387,6 +530,7 @@ const SKIP_RES_HEADERS = new Set([
   'cross-origin-embedder-policy',
   'cross-origin-resource-policy',
   'set-cookie',
+  'refresh',
 ]);
 
 // 核心代理路由
@@ -441,6 +585,16 @@ app.all('/proxy', async (req, res) => {
       }
     });
 
+    // 重写 HTTP Refresh 响应头，避免跳转脱离代理
+    const refreshHeader = upstreamRes.headers.get('refresh');
+    if (refreshHeader) {
+      const m = refreshHeader.match(/^(\s*\d+\s*;\s*url\s*=\s*)(.+)$/i);
+      if (m) {
+        const rawUrl = m[2].trim().replace(/^['"]|['"]$/g, '');
+        res.setHeader('Refresh', `${m[1]}${toProxyUrl(rawUrl, targetUrl)}`);
+      }
+    }
+
     // 重写 Cookie 属性以便本地 HTTP 环境正常接收
     const rawCookies =
       typeof upstreamRes.headers.getSetCookie === 'function'
@@ -483,6 +637,35 @@ app.all('/proxy', async (req, res) => {
     return res.send(buffer);
   } catch (err) {
     return res.status(502).send(`代理请求失败: ${err.message}`);
+  }
+});
+
+// 兜底路由：当页面 JS 直接执行类似 location.href = '/path' 脱离 /proxy 时，
+// 根据同源 Referer 还原真实目标地址并 307 重定向回代理
+app.use((req, res) => {
+  if (req.path === '/' || req.path === '/proxy' || req.path === '/favicon.ico') {
+    return res.status(404).send('Not Found');
+  }
+  const referer = req.headers.referer;
+  if (!referer) {
+    return res.status(404).send('Not Found');
+  }
+  try {
+    const refUrl = new URL(referer);
+    if (refUrl.host !== req.headers.host || refUrl.pathname !== '/proxy') {
+      return res.status(404).send('Not Found');
+    }
+    const origTarget = refUrl.searchParams.get('url');
+    if (!origTarget) {
+      return res.status(404).send('Not Found');
+    }
+    const resolved = new URL(req.originalUrl, origTarget).toString();
+    if (!/^https?:\/\//i.test(resolved)) {
+      return res.status(400).send('不支持的协议');
+    }
+    return res.redirect(307, `${PROXY_PREFIX}${encodeURIComponent(resolved)}`);
+  } catch {
+    return res.status(404).send('Not Found');
   }
 });
 
