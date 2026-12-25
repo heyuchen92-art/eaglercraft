@@ -5,12 +5,13 @@ const net = require('net');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const PROXY_PREFIX = '/proxy?url=';
+const PROXY_PREFIX = '/p/';
+const LEGACY_PREFIX = '/proxy?url=';
 
 // 接收原始请求体，便于完整转发 POST/PUT 等数据
 app.use(express.raw({ type: '*/*', limit: '20mb' }));
 
-// 允许跨域调用（按需使用）
+// 允许跨域调用
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,HEAD,OPTIONS');
@@ -19,7 +20,60 @@ app.use((req, res, next) => {
   next();
 });
 
-// 基础 SSRF 防护：拦截本地及内网 IP，避免代理被滥用访问内部服务
+// 使用 Base64URL 编码网址，避免 %3A%2F%2F、&、? 等百分号编码冲突或被截断
+function encodeTarget(url) {
+  return Buffer.from(url, 'utf8').toString('base64url');
+}
+
+function decodeTarget(encoded) {
+  if (!encoded || typeof encoded !== 'string' || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
+    return '';
+  }
+  try {
+    const decoded = Buffer.from(encoded, 'base64url').toString('utf8');
+    const parsed = new URL(decoded);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+// 从旧格式 /proxy?url=... 中安全提取目标地址，防止未编码的 & 参数被截断
+function extractRawUrlParam(originalUrl) {
+  const qIdx = originalUrl.indexOf('?');
+  if (qIdx === -1) return '';
+  const rawQuery = originalUrl.slice(qIdx + 1).split('#')[0];
+  const match = rawQuery.match(/(?:^|&)url=(.*)$/i);
+  if (!match) return '';
+  const val = match[1];
+  if (/^https?:\/\//i.test(val)) {
+    return val;
+  }
+  return val.split('&')[0];
+}
+
+// 读取单个 Cookie，无需额外安装 cookie-parser
+function getCookie(req, name) {
+  const header = req.headers.cookie;
+  if (!header) return '';
+  const parts = header.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    if (part.slice(0, idx).trim() === name) {
+      const val = part.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(val);
+      } catch {
+        return val;
+      }
+    }
+  }
+  return '';
+}
+
+// 基础 SSRF 防护：拦截本地及内网 IP
 function isPrivateIp(ip) {
   if (net.isIPv4(ip)) {
     const [a, b] = ip.split('.').map(Number);
@@ -45,8 +99,19 @@ function isPrivateIp(ip) {
 }
 
 function normalizeUrl(raw) {
-  const trimmed = (typeof raw === 'string' ? raw : '').trim();
+  let trimmed = (typeof raw === 'string' ? raw : '').trim();
   if (!trimmed) throw new Error('请输入目标网址');
+  // 仅当协议部分仍处于 URL 编码状态（如双重编码）时才解码，避免破坏目标网址自身的参数编码
+  for (let i = 0; i < 3 && /^https?%25?3a/i.test(trimmed); i++) {
+    try {
+      const next = decodeURIComponent(trimmed);
+      if (next === trimmed) break;
+      trimmed = next.trim();
+    } catch {
+      break;
+    }
+  }
+  trimmed = trimmed.replace(/^[\u200B-\u200D\uFEFF]+/, '');
   const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   return new URL(withProto).toString();
 }
@@ -73,6 +138,23 @@ async function assertSafeUrl(rawUrl) {
   return parsed;
 }
 
+function mergeIncomingQuery(targetUrl, originalUrl) {
+  const qIdx = originalUrl.indexOf('?');
+  if (qIdx === -1) return targetUrl;
+  const rawQuery = originalUrl.slice(qIdx + 1).split('#')[0];
+  if (!rawQuery) return targetUrl;
+  const parsed = new URL(targetUrl);
+  const incoming = new URLSearchParams(rawQuery);
+  const keys = new Set(incoming.keys());
+  for (const k of keys) {
+    parsed.searchParams.delete(k);
+  }
+  for (const [k, v] of incoming.entries()) {
+    parsed.searchParams.append(k, v);
+  }
+  return parsed.toString();
+}
+
 function toProxyUrl(raw, baseUrl) {
   if (!raw || typeof raw !== 'string') return raw;
   const trimmed = raw.trim();
@@ -80,6 +162,7 @@ function toProxyUrl(raw, baseUrl) {
     !trimmed ||
     trimmed.startsWith('#') ||
     trimmed.startsWith(PROXY_PREFIX) ||
+    trimmed.startsWith(LEGACY_PREFIX) ||
     /^(javascript|mailto|tel|data|blob):/i.test(trimmed)
   ) {
     return raw;
@@ -87,7 +170,7 @@ function toProxyUrl(raw, baseUrl) {
   try {
     const abs = new URL(trimmed, baseUrl).toString();
     if (!/^https?:\/\//i.test(abs)) return raw;
-    return `${PROXY_PREFIX}${encodeURIComponent(abs)}`;
+    return `${PROXY_PREFIX}${encodeTarget(abs)}`;
   } catch {
     return raw;
   }
@@ -120,7 +203,7 @@ function rewriteCss(css, baseUrl) {
   return out;
 }
 
-function decodeHtml(buffer, contentType) {
+function decodeText(buffer, contentType) {
   let charset = 'utf-8';
   const match = contentType.match(/charset=([^\s;]+)/i);
   if (match) {
@@ -146,6 +229,9 @@ function rewriteHtml(html, targetUrl) {
   }
   $('base').remove();
 
+  // 移除 no-referrer 限制，避免相对路径兜底丢失 Referer
+  $('meta[name="referrer"]').remove();
+
   // 更新 meta charset 与处理 CSP / meta refresh
   $('meta[charset]').attr('charset', 'utf-8');
   $('meta[http-equiv]').each((_, el) => {
@@ -166,7 +252,7 @@ function rewriteHtml(html, targetUrl) {
     }
   });
 
-  // 重写跳转链接：保持走代理并在新标签页打开（跳过 # 锚点和 javascript:/mailto: 等）
+  // 重写跳转链接：走代理并在新标签页打开（不加 noreferrer，保留来源地址）
   $('a[href], area[href]').each((_, el) => {
     const val = $(el).attr('href');
     if (!val) return;
@@ -221,13 +307,34 @@ function rewriteHtml(html, targetUrl) {
     if (css) $(el).text(rewriteCss(css, effectiveBase));
   });
 
-  // 注入前端拦截脚本：保证动态生成的链接、fetch/XHR、window.open、表单及 history 跳转都继续走代理
+  // 注入前端拦截脚本：使用相同的 Base64URL 编码，保证动态链接、fetch/XHR、表单、history 都走代理
   const safeBaseJson = JSON.stringify(effectiveBase).replace(/</g, '\\u003c');
   const injectScript = `<script>
 (function() {
   var BASE = ${safeBaseJson};
+  var ORIG = window.location.origin;
   var PREFIX = '${PROXY_PREFIX}';
-  var ORIGIN_PREFIX = window.location.origin + PREFIX;
+  var LEGACY = '${LEGACY_PREFIX}';
+  var ORIGIN_PREFIX = ORIG + PREFIX;
+  var ORIGIN_LEGACY = ORIG + LEGACY;
+
+  function b64urlEncode(str) {
+    var bytes = new TextEncoder().encode(str);
+    var bin = '';
+    for (var i = 0; i < bytes.length; i++) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+  }
+
+  function b64urlDecode(enc) {
+    var s = enc.replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    var bin = atob(s);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
 
   function wrap(u) {
     if (u == null) return u;
@@ -236,13 +343,20 @@ function rewriteHtml(html, targetUrl) {
       return u;
     }
     if (s.startsWith(PREFIX)) return s;
-    if (s.startsWith(ORIGIN_PREFIX)) {
-      return s.slice(window.location.origin.length);
+    if (s.startsWith(ORIGIN_PREFIX)) return s.slice(ORIG.length);
+    if (s.startsWith(LEGACY) || s.startsWith(ORIGIN_LEGACY)) {
+      var raw = unwrap(s);
+      if (raw && /^https?:\\/\\//i.test(raw)) return PREFIX + b64urlEncode(raw);
+      return s;
+    }
+    // 修正被浏览器拼成本机 localhost 的相对路径
+    if (s.startsWith(ORIG + '/')) {
+      s = s.slice(ORIG.length);
     }
     try {
       var abs = new URL(s, BASE).toString();
       if (/^https?:\\/\\//i.test(abs)) {
-        return PREFIX + encodeURIComponent(abs);
+        return PREFIX + b64urlEncode(abs);
       }
     } catch (e) {}
     return u;
@@ -251,13 +365,23 @@ function rewriteHtml(html, targetUrl) {
   function unwrap(s) {
     if (!s) return s;
     var str = String(s).trim();
-    if (str.startsWith(ORIGIN_PREFIX)) {
-      str = str.slice(window.location.origin.length);
-    }
+    if (str.startsWith(ORIGIN_PREFIX)) str = str.slice(ORIG.length);
     if (str.startsWith(PREFIX)) {
       try {
-        return decodeURIComponent(str.slice(PREFIX.length));
+        return b64urlDecode(str.slice(PREFIX.length).split('?')[0].split('#')[0]);
       } catch (e) {}
+    }
+    if (str.startsWith(ORIGIN_LEGACY)) str = str.slice(ORIG.length);
+    if (str.startsWith(LEGACY)) {
+      var raw = str.slice(LEGACY.length);
+      for (var i = 0; i < 3 && /^https?%25?3a/i.test(raw); i++) {
+        try {
+          raw = decodeURIComponent(raw);
+        } catch (e) {
+          break;
+        }
+      }
+      return raw;
     }
     return str;
   }
@@ -302,7 +426,6 @@ function rewriteHtml(html, targetUrl) {
     }
   }
 
-  // 监听动态新增或修改的链接/表单
   if (window.MutationObserver && document.documentElement) {
     var observer = new MutationObserver(function(mutations) {
       for (var i = 0; i < mutations.length; i++) {
@@ -324,7 +447,6 @@ function rewriteHtml(html, targetUrl) {
     });
   }
 
-  // 点击及中键点击时再兜底修正一次，保证一定走代理并在新标签页打开
   function onLinkClick(e) {
     var target = e.target;
     if (!target || !target.closest) return;
@@ -334,7 +456,6 @@ function rewriteHtml(html, targetUrl) {
   document.addEventListener('click', onLinkClick, true);
   document.addEventListener('auxclick', onLinkClick, true);
 
-  // 拦截 fetch
   var origFetch = window.fetch;
   if (origFetch) {
     window.fetch = function(input, init) {
@@ -353,7 +474,6 @@ function rewriteHtml(html, targetUrl) {
     };
   }
 
-  // 拦截 XMLHttpRequest
   var origOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function(method, url) {
     var args = Array.prototype.slice.call(arguments);
@@ -361,14 +481,12 @@ function rewriteHtml(html, targetUrl) {
     return origOpen.apply(this, args);
   };
 
-  // 拦截 window.open
   var origWinOpen = window.open;
   window.open = function(url, target, features) {
     var u = (url == null || url === '' || url === 'about:blank') ? url : wrap(url);
     return origWinOpen.call(this, u, target, features);
   };
 
-  // 拦截 history.pushState / replaceState，避免地址栏脱离 /proxy 导致相对路径失效
   if (window.history) {
     ['pushState', 'replaceState'].forEach(function(fnName) {
       var origFn = window.history[fnName];
@@ -380,7 +498,6 @@ function rewriteHtml(html, targetUrl) {
     });
   }
 
-  // 拦截表单提交（GET / POST 及 formaction）
   document.addEventListener('submit', function(e) {
     var form = e.target;
     if (!form || form.tagName !== 'FORM') return;
@@ -409,9 +526,11 @@ function rewriteHtml(html, targetUrl) {
         fd.append(submitter.name, submitter.value || '');
       }
       fd.forEach(function(val, key) {
-        target.searchParams.append(key, String(val));
+        if (typeof val === 'string') {
+          target.searchParams.append(key, val);
+        }
       });
-      var finalUrl = PREFIX + encodeURIComponent(target.toString());
+      var finalUrl = PREFIX + b64urlEncode(target.toString());
       if (formTarget === '_blank') {
         window.open(finalUrl, '_blank', 'noopener');
       } else {
@@ -431,7 +550,7 @@ function rewriteHtml(html, targetUrl) {
   return $.html();
 }
 
-// 首页输入界面（在新标签页打开代理结果）
+// 首页输入界面：提交时直接转成 /p/Base64URL 并在新标签页打开
 app.get('/', (req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(`<!DOCTYPE html>
@@ -491,12 +610,39 @@ app.get('/', (req, res) => {
   <div class="card">
     <h1>简易网页代理</h1>
     <p>输入要访问的网址，将在新标签页通过服务器代理打开。</p>
-    <form action="/proxy" method="GET" target="_blank" rel="noopener">
-      <input type="text" name="url" placeholder="例如: https://example.com" required autofocus />
+    <form id="proxyForm" action="/proxy" method="GET" target="_blank" rel="noopener">
+      <input id="urlInput" type="text" name="url" placeholder="例如: https://example.com" required autofocus />
       <button type="submit">访问</button>
     </form>
-    <div class="tip">直接调用接口格式：<code>/proxy?url=https%3A%2F%2Fexample.com</code></div>
+    <div class="tip">新地址格式：<code>/p/Base64URL编码</code>（自动转换，也兼容 <code>/proxy?url=网址</code>）</div>
   </div>
+  <script>
+    function b64urlEncode(str) {
+      var bytes = new TextEncoder().encode(str);
+      var bin = '';
+      for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+    }
+    document.getElementById('proxyForm').addEventListener('submit', function(e) {
+      e.preventDefault();
+      var raw = (document.getElementById('urlInput').value || '').trim();
+      for (var i = 0; i < 3 && /^https?%25?3a/i.test(raw); i++) {
+        try {
+          var next = decodeURIComponent(raw);
+          if (next === raw) break;
+          raw = next.trim();
+        } catch (err) { break; }
+      }
+      if (!raw) return;
+      var full = /^https?:\\/\\//i.test(raw) ? raw : 'https://' + raw;
+      try {
+        var parsed = new URL(full).toString();
+        window.open('/p/' + b64urlEncode(parsed), '_blank', 'noopener');
+      } catch (err) {
+        alert('请输入有效的网址，例如 https://example.com');
+      }
+    });
+  </script>
 </body>
 </html>`);
 });
@@ -526,6 +672,7 @@ const SKIP_RES_HEADERS = new Set([
   'content-security-policy-report-only',
   'x-frame-options',
   'strict-transport-security',
+  'referrer-policy',
   'cross-origin-opener-policy',
   'cross-origin-embedder-policy',
   'cross-origin-resource-policy',
@@ -533,12 +680,11 @@ const SKIP_RES_HEADERS = new Set([
   'refresh',
 ]);
 
-// 核心代理路由
-app.all('/proxy', async (req, res) => {
+async function handleProxy(req, res, rawTargetUrl) {
   let targetUrl;
   let parsedUrl;
   try {
-    targetUrl = normalizeUrl(req.query.url);
+    targetUrl = normalizeUrl(rawTargetUrl);
     parsedUrl = await assertSafeUrl(targetUrl);
   } catch (err) {
     return res.status(400).send(`请求地址无效: ${err.message}`);
@@ -548,6 +694,16 @@ app.all('/proxy', async (req, res) => {
   for (const [key, val] of Object.entries(req.headers)) {
     const lower = key.toLowerCase();
     if (SKIP_REQ_HEADERS.has(lower) || val === undefined) continue;
+    if (lower === 'cookie') {
+      const filtered = String(Array.isArray(val) ? val.join('; ') : val)
+        .split(';')
+        .map((s) => s.trim())
+        .filter((s) => s && !s.startsWith('__proxy_last='))
+        .join('; ');
+      if (!filtered) continue;
+      upstreamHeaders[key] = filtered;
+      continue;
+    }
     upstreamHeaders[key] = Array.isArray(val) ? val.join(', ') : val;
   }
 
@@ -570,7 +726,7 @@ app.all('/proxy', async (req, res) => {
       signal: AbortSignal.timeout(20000),
     });
 
-    // 处理 3xx 重定向，保持继续走代理
+    // 处理 3xx 重定向，保持走代理
     const location = upstreamRes.headers.get('location');
     if (upstreamRes.status >= 300 && upstreamRes.status < 400 && location) {
       res.status(upstreamRes.status);
@@ -585,7 +741,7 @@ app.all('/proxy', async (req, res) => {
       }
     });
 
-    // 重写 HTTP Refresh 响应头，避免跳转脱离代理
+    // 重写 HTTP Refresh 响应头
     const refreshHeader = upstreamRes.headers.get('refresh');
     if (refreshHeader) {
       const m = refreshHeader.match(/^(\s*\d+\s*;\s*url\s*=\s*)(.+)$/i);
@@ -595,7 +751,7 @@ app.all('/proxy', async (req, res) => {
       }
     }
 
-    // 重写 Cookie 属性以便本地 HTTP 环境正常接收
+    // 重写上游 Cookie 的 Path 为 /，确保跨跳转正常携带
     const rawCookies =
       typeof upstreamRes.headers.getSetCookie === 'function'
         ? upstreamRes.headers.getSetCookie()
@@ -603,13 +759,18 @@ app.all('/proxy', async (req, res) => {
           ? [upstreamRes.headers.get('set-cookie')]
           : [];
     if (rawCookies.length) {
-      const rewrittenCookies = rawCookies.map((c) =>
-        c
+      const rewrittenCookies = rawCookies.map((c) => {
+        let out = c
           .replace(/;\s*Domain=[^;]*/gi, '')
           .replace(/;\s*Secure\b/gi, '')
-          .replace(/;\s*SameSite=None\b/gi, '; SameSite=Lax')
-          .replace(/;\s*Path=[^;]*/gi, '; Path=/proxy')
-      );
+          .replace(/;\s*SameSite=None\b/gi, '; SameSite=Lax');
+        if (/;\s*Path=/i.test(out)) {
+          out = out.replace(/;\s*Path=[^;]*/gi, '; Path=/');
+        } else {
+          out += '; Path=/';
+        }
+        return out;
+      });
       res.setHeader('Set-Cookie', rewrittenCookies);
     }
 
@@ -623,49 +784,105 @@ app.all('/proxy', async (req, res) => {
 
     res.status(status);
     if (contentType.includes('text/html')) {
-      const html = decodeHtml(buffer, contentType);
+      // 记录最近访问的 HTML 页面，供无 Referer 时的相对路径兜底使用
+      if (req.headers['sec-fetch-dest'] !== 'iframe') {
+        res.cookie('__proxy_last', encodeTarget(targetUrl), {
+          httpOnly: true,
+          sameSite: 'lax',
+          path: '/',
+        });
+      }
+      const html = decodeText(buffer, contentType);
       const rewritten = rewriteHtml(html, targetUrl);
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       return res.send(rewritten);
     }
     if (contentType.includes('text/css')) {
-      const css = buffer.toString('utf8');
+      const css = decodeText(buffer, contentType);
       res.setHeader('Content-Type', 'text/css; charset=utf-8');
       return res.send(rewriteCss(css, targetUrl));
     }
 
     return res.send(buffer);
   } catch (err) {
-    return res.status(502).send(`代理请求失败: ${err.message}`);
+    return res.status(502).send(`代理请求失败 (${targetUrl}): ${err.message}`);
   }
+}
+
+// 主代理路由：/p/<Base64URL>
+app.all('/p/:encoded', async (req, res, next) => {
+  const decodedUrl = decodeTarget(req.params.encoded);
+  if (!decodedUrl) {
+    // 可能是网页内的相对路径被解析成 /p/xxx，交给下面的兜底路由还原
+    return next();
+  }
+  const mergedUrl = mergeIncomingQuery(decodedUrl, req.originalUrl);
+  return handleProxy(req, res, mergedUrl);
 });
 
-// 兜底路由：当页面 JS 直接执行类似 location.href = '/path' 脱离 /proxy 时，
-// 根据同源 Referer 还原真实目标地址并 307 重定向回代理
-app.use((req, res) => {
-  if (req.path === '/' || req.path === '/proxy' || req.path === '/favicon.ico') {
-    return res.status(404).send('Not Found');
-  }
-  const referer = req.headers.referer;
-  if (!referer) {
-    return res.status(404).send('Not Found');
-  }
+// 兼容旧格式：/proxy?url=...
+app.all('/proxy', async (req, res) => {
+  const raw =
+    extractRawUrlParam(req.originalUrl) ||
+    (typeof req.query.url === 'string' ? req.query.url : '');
+  let targetUrl;
   try {
-    const refUrl = new URL(referer);
-    if (refUrl.host !== req.headers.host || refUrl.pathname !== '/proxy') {
-      return res.status(404).send('Not Found');
-    }
-    const origTarget = refUrl.searchParams.get('url');
-    if (!origTarget) {
-      return res.status(404).send('Not Found');
-    }
-    const resolved = new URL(req.originalUrl, origTarget).toString();
+    targetUrl = normalizeUrl(raw);
+    await assertSafeUrl(targetUrl);
+  } catch (err) {
+    return res.status(400).send(`请求地址无效: ${err.message}`);
+  }
+  if (req.method.toUpperCase() === 'GET') {
+    return res.redirect(302, `${PROXY_PREFIX}${encodeTarget(targetUrl)}`);
+  }
+  return handleProxy(req, res, targetUrl);
+});
+
+// 兜底路由：把脱离 /p/ 的相对路径跳转自动还原并重定向回代理
+app.use((req, res) => {
+  if (req.path === '/' || req.path === '/favicon.ico') {
+    return res.status(404).send('Not Found');
+  }
+
+  let baseTarget = '';
+  const referer = req.headers.referer;
+  if (referer) {
+    try {
+      const refUrl = new URL(referer);
+      if (refUrl.host === req.headers.host) {
+        if (refUrl.pathname.startsWith(PROXY_PREFIX)) {
+          const enc = refUrl.pathname.slice(PROXY_PREFIX.length).split('/')[0];
+          baseTarget = decodeTarget(enc) || '';
+        } else if (refUrl.pathname === '/proxy') {
+          const raw = extractRawUrlParam(refUrl.pathname + refUrl.search);
+          if (raw) baseTarget = normalizeUrl(raw);
+        }
+      }
+    } catch {}
+  }
+
+  if (!baseTarget) {
+    const lastCookie = getCookie(req, '__proxy_last');
+    if (lastCookie) baseTarget = decodeTarget(lastCookie) || '';
+  }
+
+  if (!baseTarget) {
+    return res.status(404).send('未找到对应的代理地址，请返回首页重新输入网址打开。');
+  }
+
+  let relPath = req.originalUrl;
+  if (relPath.startsWith(PROXY_PREFIX)) {
+    relPath = relPath.slice(PROXY_PREFIX.length);
+  }
+
+  try {
+    const resolved = new URL(relPath, baseTarget).toString();
     if (!/^https?:\/\//i.test(resolved)) {
       return res.status(400).send('不支持的协议');
     }
-    return res.redirect(307, `${PROXY_PREFIX}${encodeURIComponent(resolved)}`);
+    return res.redirect(307, `${PROXY_PREFIX}${encodeTarget(resolved)}`);
   } catch {
-    return res.status(404).send('Not Found');
+    return res.status(404).send('地址解析失败，请返回首页重新输入网址打开。');
   }
 });
 
