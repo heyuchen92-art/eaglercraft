@@ -2,11 +2,172 @@ const express = require('express');
 const cheerio = require('cheerio');
 const dns = require('dns').promises;
 const net = require('net');
+const path = require('path');
+const fs = require('fs');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const PROXY_PREFIX = '/p/';
 const LEGACY_PREFIX = '/proxy?url=';
+
+// 自定义光标配置（按需微调）
+const CURSOR_ROUTE = '/__proxy_cursor';
+const CURSOR_SIZE = 36;       // 光标显示宽高（像素）
+const CURSOR_HOTSPOT_X = 10;  // 点击尖端 X 偏移（对应镐子左上角蓝色尖端）
+const CURSOR_HOTSPOT_Y = 6;   // 点击尖端 Y 偏移
+const CURSOR_CANDIDATES = [
+  'image.png',
+  'cursor.webp',
+  'cursor.gif',
+  'cursor.svg',
+  'cursor.cur',
+  'cursor.jpg',
+  'cursor.jpeg',
+  'images (18).jpeg',
+];
+
+function findCursorFile() {
+  for (const name of CURSOR_CANDIDATES) {
+    const fullPath = path.join(__dirname, name);
+    if (fs.existsSync(fullPath)) return fullPath;
+  }
+  return null;
+}
+
+// 生成自定义光标注入脚本（首页与所有被代理网页共用）
+function buildCursorScript() {
+  return `<script>
+(function() {
+  if (window.__proxyCursorInstalled) return;
+  window.__proxyCursorInstalled = true;
+
+  var SRC = '${CURSOR_ROUTE}';
+  var SIZE = ${CURSOR_SIZE};
+  var HX = ${CURSOR_HOTSPOT_X};
+  var HY = ${CURSOR_HOTSPOT_Y};
+  var enabled = false;
+  var mounted = false;
+  var wrapEl = null;
+  var imgEl = null;
+  var hideStyleEl = null;
+
+  function ensureStyles() {
+    if (document.getElementById('__proxy_cursor_base_style')) return;
+    var baseStyle = document.createElement('style');
+    baseStyle.id = '__proxy_cursor_base_style';
+    baseStyle.textContent =
+      '#__proxy_cursor_wrap{' +
+        'position:fixed !important;left:0 !important;top:0 !important;' +
+        'width:' + SIZE + 'px !important;height:' + SIZE + 'px !important;' +
+        'margin:0 !important;padding:0 !important;border:0 !important;' +
+        'background:transparent !important;pointer-events:none !important;' +
+        'user-select:none !important;-webkit-user-select:none !important;' +
+        'opacity:1 !important;visibility:visible !important;' +
+        'z-index:2147483647 !important;will-change:transform !important;' +
+      '}' +
+      '#__proxy_cursor_img{' +
+        'display:block !important;' +
+        'width:' + SIZE + 'px !important;height:' + SIZE + 'px !important;' +
+        'max-width:none !important;max-height:none !important;' +
+        'margin:0 !important;padding:0 !important;border:0 !important;' +
+        'border-radius:0 !important;box-shadow:none !important;' +
+        'background:transparent !important;object-fit:contain !important;' +
+        'image-rendering:pixelated !important;' +
+        'opacity:1 !important;visibility:visible !important;' +
+        'transform-origin:' + HX + 'px ' + HY + 'px !important;' +
+        'transition:transform 0.06s ease-out !important;' +
+        'pointer-events:none !important;' +
+      '}';
+    (document.head || document.documentElement).appendChild(baseStyle);
+  }
+
+  function enableNativeHide() {
+    if (enabled) return;
+    enabled = true;
+    hideStyleEl = document.getElementById('__proxy_cursor_hide_style');
+    if (!hideStyleEl) {
+      hideStyleEl = document.createElement('style');
+      hideStyleEl.id = '__proxy_cursor_hide_style';
+      hideStyleEl.textContent = 'html,body,*,*::before,*::after{cursor:none !important;}';
+      (document.head || document.documentElement).appendChild(hideStyleEl);
+    }
+  }
+
+  function hideCursor() {
+    if (wrapEl) wrapEl.style.setProperty('display', 'none', 'important');
+  }
+
+  function moveCursor(e) {
+    if (!enabled || !wrapEl) return;
+    if (e.pointerType && e.pointerType !== 'mouse' && e.pointerType !== 'pen') {
+      hideCursor();
+      return;
+    }
+    wrapEl.style.setProperty('display', 'block', 'important');
+    wrapEl.style.setProperty(
+      'transform',
+      'translate3d(' + (e.clientX - HX) + 'px,' + (e.clientY - HY) + 'px,0)',
+      'important'
+    );
+  }
+
+  function pressCursor() {
+    if (enabled && imgEl) {
+      imgEl.style.setProperty('transform', 'rotate(-18deg)', 'important');
+    }
+  }
+
+  function releaseCursor() {
+    if (imgEl) {
+      imgEl.style.setProperty('transform', 'rotate(0deg)', 'important');
+    }
+  }
+
+  function mount() {
+    if (mounted || !document.documentElement) return;
+    mounted = true;
+    ensureStyles();
+
+    wrapEl = document.createElement('div');
+    wrapEl.id = '__proxy_cursor_wrap';
+    wrapEl.setAttribute('aria-hidden', 'true');
+    wrapEl.style.setProperty('display', 'none', 'important');
+
+    imgEl = document.createElement('img');
+    imgEl.id = '__proxy_cursor_img';
+    imgEl.alt = '';
+    imgEl.draggable = false;
+    imgEl.addEventListener('load', enableNativeHide);
+    imgEl.addEventListener('error', function() {
+      enabled = false;
+      if (hideStyleEl && hideStyleEl.parentNode) hideStyleEl.parentNode.removeChild(hideStyleEl);
+      if (wrapEl && wrapEl.parentNode) wrapEl.parentNode.removeChild(wrapEl);
+    });
+    imgEl.src = SRC;
+
+    wrapEl.appendChild(imgEl);
+    document.documentElement.appendChild(wrapEl);
+    if (imgEl.complete && imgEl.naturalWidth > 0) enableNativeHide();
+
+    window.addEventListener('pointermove', moveCursor, { passive: true, capture: true });
+    window.addEventListener('mousemove', moveCursor, { passive: true, capture: true });
+    window.addEventListener('mousedown', pressCursor, { passive: true, capture: true });
+    window.addEventListener('mouseup', releaseCursor, { passive: true, capture: true });
+    document.documentElement.addEventListener('mouseleave', hideCursor, true);
+    window.addEventListener('blur', function() {
+      releaseCursor();
+      hideCursor();
+    });
+  }
+
+  if (document.documentElement) {
+    mount();
+  } else {
+    document.addEventListener('DOMContentLoaded', mount, { once: true });
+  }
+})();
+</script>`;
+}
 
 // 接收原始请求体，便于完整转发 POST/PUT 等数据
 app.use(express.raw({ type: '*/*', limit: '20mb' }));
@@ -18,6 +179,19 @@ app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Headers', '*');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
+});
+
+// 输出自定义光标图片
+app.get(CURSOR_ROUTE, (req, res) => {
+  const filePath = findCursorFile();
+  if (!filePath) {
+    return res.status(404).send('未找到光标图片，请将 images (18).jpeg 或 cursor.png 放到 server.js 同目录');
+  }
+  if (filePath.toLowerCase().endsWith('.cur')) {
+    res.setHeader('Content-Type', 'image/x-icon');
+  }
+  res.setHeader('Cache-Control', 'no-cache');
+  return res.sendFile(filePath);
 });
 
 // 使用 Base64URL 编码网址，避免百分号编码冲突或参数截断
@@ -170,6 +344,7 @@ function toProxyUrl(raw, baseUrl) {
   if (
     !trimmed ||
     trimmed.startsWith('#') ||
+    trimmed.startsWith(CURSOR_ROUTE) ||
     trimmed.startsWith(PROXY_PREFIX) ||
     trimmed.startsWith(LEGACY_PREFIX) ||
     /^(javascript|mailto|tel|data|blob):/i.test(trimmed)
@@ -322,6 +497,7 @@ function rewriteHtml(html, targetUrl) {
   var ORIG = window.location.origin;
   var PREFIX = '${PROXY_PREFIX}';
   var LEGACY = '${LEGACY_PREFIX}';
+  var CURSOR_ROUTE = '${CURSOR_ROUTE}';
   var ORIGIN_PREFIX = ORIG + PREFIX;
   var ORIGIN_LEGACY = ORIG + LEGACY;
 
@@ -349,6 +525,7 @@ function rewriteHtml(html, targetUrl) {
     if (!s || s.startsWith('#') || /^(javascript|mailto|tel|data|blob):/i.test(s)) {
       return u;
     }
+    if (s.startsWith(CURSOR_ROUTE) || s.startsWith(ORIG + CURSOR_ROUTE)) return s;
     if (s.startsWith(PREFIX)) return s;
     if (s.startsWith(ORIGIN_PREFIX)) return s.slice(ORIG.length);
     if (s.startsWith(LEGACY) || s.startsWith(ORIGIN_LEGACY)) {
@@ -526,7 +703,6 @@ function rewriteHtml(html, targetUrl) {
       if (submitter && submitter.name) {
         fd.append(submitter.name, submitter.value || '');
       }
-      // 保留 action 原有的查询参数，只覆盖表单里提交的同名参数
       var replaced = new Set();
       fd.forEach(function(val, key) {
         if (typeof val === 'string') {
@@ -546,7 +722,7 @@ function rewriteHtml(html, targetUrl) {
     } catch (err) {}
   }, true);
 })();
-</script>`;
+</script>${buildCursorScript()}`;
 
   if ($('head').length) {
     $('head').prepend(injectScript);
@@ -611,6 +787,7 @@ app.get('/', (req, res) => {
     button:hover { background: #0284c7; }
     .tip { margin-top: 14px; font-size: 12px; color: #64748b; }
   </style>
+  ${buildCursorScript()}
 </head>
 <body>
   <div class="card">
@@ -720,7 +897,6 @@ async function handleProxy(req, res, rawTargetUrl) {
     upstreamHeaders['origin'] = parsedUrl.origin;
   }
 
-  // 还原真实的 Referer 地址
   const realReferer = req.headers.referer
     ? extractProxyTargetFromUrl(req.headers.referer, req.headers.host)
     : '';
@@ -851,9 +1027,8 @@ app.all('/proxy', async (req, res) => {
   return handleProxy(req, res, targetUrl);
 });
 
-// 兜底路由：处理 /p/<编码>/子路径 与相对路径跳转
 app.use((req, res) => {
-  if (req.path === '/' || req.path === '/favicon.ico') {
+  if (req.path === '/' || req.path === '/favicon.ico' || req.path === CURSOR_ROUTE) {
     return res.status(404).send('Not Found');
   }
 
@@ -899,4 +1074,10 @@ app.use((req, res) => {
 
 app.listen(PORT, () => {
   console.log(`网页代理已启动: http://localhost:${PORT}`);
+  const cursorFile = findCursorFile();
+  if (cursorFile) {
+    console.log(`已加载自定义光标: ${path.basename(cursorFile)}`);
+  } else {
+    console.log('未找到光标图片，请把 images (18).jpeg 或 cursor.png 放到 server.js 同目录');
+  }
 });
