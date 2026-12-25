@@ -20,7 +20,7 @@ app.use((req, res, next) => {
   next();
 });
 
-// 使用 Base64URL 编码网址，避免 %3A%2F%2F、&、? 等百分号编码冲突或被截断
+// 使用 Base64URL 编码网址，避免百分号编码冲突或参数截断
 function encodeTarget(url) {
   return Buffer.from(url, 'utf8').toString('base64url');
 }
@@ -39,7 +39,6 @@ function decodeTarget(encoded) {
   }
 }
 
-// 从旧格式 /proxy?url=... 中安全提取目标地址，防止未编码的 & 参数被截断
 function extractRawUrlParam(originalUrl) {
   const qIdx = originalUrl.indexOf('?');
   if (qIdx === -1) return '';
@@ -47,18 +46,29 @@ function extractRawUrlParam(originalUrl) {
   const match = rawQuery.match(/(?:^|&)url=(.*)$/i);
   if (!match) return '';
   const val = match[1];
-  if (/^https?:\/\//i.test(val)) {
-    return val;
-  }
-  return val.split('&')[0];
+  return /^https?:\/\//i.test(val) ? val : val.split('&')[0];
 }
 
-// 读取单个 Cookie，无需额外安装 cookie-parser
+function extractProxyTargetFromUrl(urlStr, expectedHost) {
+  try {
+    const u = new URL(urlStr);
+    if (expectedHost && u.host !== expectedHost) return '';
+    if (u.pathname.startsWith(PROXY_PREFIX)) {
+      const enc = u.pathname.slice(PROXY_PREFIX.length).split('/')[0];
+      return decodeTarget(enc) || '';
+    }
+    if (u.pathname === '/proxy') {
+      const raw = extractRawUrlParam(u.pathname + u.search);
+      return raw ? normalizeUrl(raw) : '';
+    }
+  } catch {}
+  return '';
+}
+
 function getCookie(req, name) {
   const header = req.headers.cookie;
   if (!header) return '';
-  const parts = header.split(';');
-  for (const part of parts) {
+  for (const part of header.split(';')) {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
     if (part.slice(0, idx).trim() === name) {
@@ -101,7 +111,6 @@ function isPrivateIp(ip) {
 function normalizeUrl(raw) {
   let trimmed = (typeof raw === 'string' ? raw : '').trim();
   if (!trimmed) throw new Error('请输入目标网址');
-  // 仅当协议部分仍处于 URL 编码状态（如双重编码）时才解码，避免破坏目标网址自身的参数编码
   for (let i = 0; i < 3 && /^https?%25?3a/i.test(trimmed); i++) {
     try {
       const next = decodeURIComponent(trimmed);
@@ -203,12 +212,20 @@ function rewriteCss(css, baseUrl) {
   return out;
 }
 
-function decodeText(buffer, contentType) {
-  let charset = 'utf-8';
+// 优先读取 HTTP 头中的 charset；缺失时探测 HTML <meta charset>（兼容 GBK/GB2312 等）
+function decodeText(buffer, contentType, sniffHtmlCharset = false) {
+  let charset = '';
   const match = contentType.match(/charset=([^\s;]+)/i);
   if (match) {
     charset = match[1].replace(/['"]/g, '').trim().toLowerCase();
   }
+  if (!charset && sniffHtmlCharset) {
+    const head = buffer.subarray(0, 2048).toString('latin1');
+    const meta1 = head.match(/<meta[^>]+charset=["']?\s*([a-zA-Z0-9_-]+)/i);
+    const meta2 = head.match(/content=["'][^"']*charset=([a-zA-Z0-9_-]+)/i);
+    charset = ((meta1 && meta1[1]) || (meta2 && meta2[1]) || '').toLowerCase();
+  }
+  if (!charset) charset = 'utf-8';
   try {
     return new TextDecoder(charset).decode(buffer);
   } catch {
@@ -219,7 +236,6 @@ function decodeText(buffer, contentType) {
 function rewriteHtml(html, targetUrl) {
   const $ = cheerio.load(html);
 
-  // 如果存在 <base>，先以其作为相对路径基准，再移除避免冲突
   let effectiveBase = targetUrl;
   const baseHref = $('base[href]').first().attr('href');
   if (baseHref) {
@@ -229,10 +245,7 @@ function rewriteHtml(html, targetUrl) {
   }
   $('base').remove();
 
-  // 移除 no-referrer 限制，避免相对路径兜底丢失 Referer
   $('meta[name="referrer"]').remove();
-
-  // 更新 meta charset 与处理 CSP / meta refresh
   $('meta[charset]').attr('charset', 'utf-8');
   $('meta[http-equiv]').each((_, el) => {
     const equiv = ($(el).attr('http-equiv') || '').toLowerCase();
@@ -252,7 +265,7 @@ function rewriteHtml(html, targetUrl) {
     }
   });
 
-  // 重写跳转链接：走代理并在新标签页打开（不加 noreferrer，保留来源地址）
+  // 跳转链接走代理并在新标签页打开
   $('a[href], area[href]').each((_, el) => {
     const val = $(el).attr('href');
     if (!val) return;
@@ -263,7 +276,6 @@ function rewriteHtml(html, targetUrl) {
     }
   });
 
-  // 重写其它常见资源和表单 URL 属性
   const urlAttrs = [
     ['link[href]', 'href'],
     ['img[src], script[src], iframe[src], source[src], audio[src], video[src], embed[src]', 'src'],
@@ -281,23 +293,19 @@ function rewriteHtml(html, targetUrl) {
     });
   }
 
-  // 没有 action 属性的表单默认提交到当前被代理地址
   $('form').each((_, el) => {
     if (!$(el).attr('action')) {
       $(el).attr('action', toProxyUrl(effectiveBase, effectiveBase));
     }
   });
 
-  // 重写 srcset
   $('img[srcset], source[srcset]').each((_, el) => {
     const val = $(el).attr('srcset');
     if (val) $(el).attr('srcset', rewriteSrcset(val, effectiveBase));
   });
 
-  // 移除 SRI 校验，防止代理资源被浏览器拦截
   $('[integrity]').removeAttr('integrity');
 
-  // 重写内联 style 属性和 <style> 标签
   $('[style]').each((_, el) => {
     const style = $(el).attr('style');
     if (style) $(el).attr('style', rewriteCss(style, effectiveBase));
@@ -307,7 +315,6 @@ function rewriteHtml(html, targetUrl) {
     if (css) $(el).text(rewriteCss(css, effectiveBase));
   });
 
-  // 注入前端拦截脚本：使用相同的 Base64URL 编码，保证动态链接、fetch/XHR、表单、history 都走代理
   const safeBaseJson = JSON.stringify(effectiveBase).replace(/</g, '\\u003c');
   const injectScript = `<script>
 (function() {
@@ -349,7 +356,6 @@ function rewriteHtml(html, targetUrl) {
       if (raw && /^https?:\\/\\//i.test(raw)) return PREFIX + b64urlEncode(raw);
       return s;
     }
-    // 修正被浏览器拼成本机 localhost 的相对路径
     if (s.startsWith(ORIG + '/')) {
       s = s.slice(ORIG.length);
     }
@@ -393,9 +399,7 @@ function rewriteHtml(html, targetUrl) {
       var raw = el.getAttribute('href');
       if (!raw) return;
       var wrapped = wrap(raw);
-      if (wrapped && wrapped !== raw) {
-        el.setAttribute('href', wrapped);
-      }
+      if (wrapped && wrapped !== raw) el.setAttribute('href', wrapped);
       if (typeof wrapped === 'string' && wrapped.startsWith(PREFIX)) {
         if (el.getAttribute('target') !== '_blank') el.setAttribute('target', '_blank');
         if (el.getAttribute('rel') !== 'noopener') el.setAttribute('rel', 'noopener');
@@ -433,9 +437,7 @@ function rewriteHtml(html, targetUrl) {
         if (m.type === 'attributes') {
           patchLinkEl(m.target);
         } else if (m.type === 'childList') {
-          for (var j = 0; j < m.addedNodes.length; j++) {
-            scanNode(m.addedNodes[j]);
-          }
+          for (var j = 0; j < m.addedNodes.length; j++) scanNode(m.addedNodes[j]);
         }
       }
     });
@@ -520,13 +522,18 @@ function rewriteHtml(html, targetUrl) {
     var actionUrl = unwrap(rawAction);
     try {
       var target = new URL(actionUrl, BASE);
-      target.search = '';
       var fd = new FormData(form);
       if (submitter && submitter.name) {
         fd.append(submitter.name, submitter.value || '');
       }
+      // 保留 action 原有的查询参数，只覆盖表单里提交的同名参数
+      var replaced = new Set();
       fd.forEach(function(val, key) {
         if (typeof val === 'string') {
+          if (!replaced.has(key)) {
+            target.searchParams.delete(key);
+            replaced.add(key);
+          }
           target.searchParams.append(key, val);
         }
       });
@@ -550,7 +557,6 @@ function rewriteHtml(html, targetUrl) {
   return $.html();
 }
 
-// 首页输入界面：提交时直接转成 /p/Base64URL 并在新标签页打开
 app.get('/', (req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(`<!DOCTYPE html>
@@ -687,6 +693,7 @@ async function handleProxy(req, res, rawTargetUrl) {
     targetUrl = normalizeUrl(rawTargetUrl);
     parsedUrl = await assertSafeUrl(targetUrl);
   } catch (err) {
+    console.error(`[INVALID] ${req.method} ${rawTargetUrl} -> ${err.message}`);
     return res.status(400).send(`请求地址无效: ${err.message}`);
   }
 
@@ -712,7 +719,12 @@ async function handleProxy(req, res, rawTargetUrl) {
   if (hasBody || req.headers.origin) {
     upstreamHeaders['origin'] = parsedUrl.origin;
   }
-  upstreamHeaders['referer'] = `${parsedUrl.origin}/`;
+
+  // 还原真实的 Referer 地址
+  const realReferer = req.headers.referer
+    ? extractProxyTargetFromUrl(req.headers.referer, req.headers.host)
+    : '';
+  upstreamHeaders['referer'] = realReferer || `${parsedUrl.origin}/`;
 
   const body =
     hasBody && Buffer.isBuffer(req.body) && req.body.length > 0 ? req.body : undefined;
@@ -726,22 +738,24 @@ async function handleProxy(req, res, rawTargetUrl) {
       signal: AbortSignal.timeout(20000),
     });
 
-    // 处理 3xx 重定向，保持走代理
     const location = upstreamRes.headers.get('location');
     if (upstreamRes.status >= 300 && upstreamRes.status < 400 && location) {
+      let nextTarget = location;
+      try {
+        nextTarget = new URL(location, targetUrl).toString();
+      } catch {}
+      console.log(`[REDIRECT ${upstreamRes.status}] ${targetUrl} -> ${nextTarget}`);
       res.status(upstreamRes.status);
       res.setHeader('Location', toProxyUrl(location, targetUrl));
       return res.end();
     }
 
-    // 透传安全的响应头
     upstreamRes.headers.forEach((value, key) => {
       if (!SKIP_RES_HEADERS.has(key.toLowerCase())) {
         res.setHeader(key, value);
       }
     });
 
-    // 重写 HTTP Refresh 响应头
     const refreshHeader = upstreamRes.headers.get('refresh');
     if (refreshHeader) {
       const m = refreshHeader.match(/^(\s*\d+\s*;\s*url\s*=\s*)(.+)$/i);
@@ -751,7 +765,6 @@ async function handleProxy(req, res, rawTargetUrl) {
       }
     }
 
-    // 重写上游 Cookie 的 Path 为 /，确保跨跳转正常携带
     const rawCookies =
       typeof upstreamRes.headers.getSetCookie === 'function'
         ? upstreamRes.headers.getSetCookie()
@@ -775,16 +788,17 @@ async function handleProxy(req, res, rawTargetUrl) {
     }
 
     const status = upstreamRes.status;
+    const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
+    console.log(`[PROXY ${status}] ${method} ${targetUrl}${contentType ? ` (${contentType.split(';')[0]})` : ''}`);
+
     if (method === 'HEAD' || status === 204 || status === 304) {
       return res.status(status).end();
     }
 
-    const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
     const buffer = Buffer.from(await upstreamRes.arrayBuffer());
 
     res.status(status);
     if (contentType.includes('text/html')) {
-      // 记录最近访问的 HTML 页面，供无 Referer 时的相对路径兜底使用
       if (req.headers['sec-fetch-dest'] !== 'iframe') {
         res.cookie('__proxy_last', encodeTarget(targetUrl), {
           httpOnly: true,
@@ -792,35 +806,34 @@ async function handleProxy(req, res, rawTargetUrl) {
           path: '/',
         });
       }
-      const html = decodeText(buffer, contentType);
+      const html = decodeText(buffer, contentType, true);
       const rewritten = rewriteHtml(html, targetUrl);
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       return res.send(rewritten);
     }
     if (contentType.includes('text/css')) {
-      const css = decodeText(buffer, contentType);
+      const css = decodeText(buffer, contentType, false);
       res.setHeader('Content-Type', 'text/css; charset=utf-8');
       return res.send(rewriteCss(css, targetUrl));
     }
 
     return res.send(buffer);
   } catch (err) {
+    console.error(`[ERROR] ${method} ${targetUrl} -> ${err.message}`);
     return res.status(502).send(`代理请求失败 (${targetUrl}): ${err.message}`);
   }
 }
 
-// 主代理路由：/p/<Base64URL>
-app.all('/p/:encoded', async (req, res, next) => {
+app.all('/p/:encoded', async (req, res) => {
   const decodedUrl = decodeTarget(req.params.encoded);
   if (!decodedUrl) {
-    // 可能是网页内的相对路径被解析成 /p/xxx，交给下面的兜底路由还原
-    return next();
+    console.log(`[INVALID /p] ${req.originalUrl}`);
+    return res.status(400).send('无效的代理编码地址');
   }
   const mergedUrl = mergeIncomingQuery(decodedUrl, req.originalUrl);
   return handleProxy(req, res, mergedUrl);
 });
 
-// 兼容旧格式：/proxy?url=...
 app.all('/proxy', async (req, res) => {
   const raw =
     extractRawUrlParam(req.originalUrl) ||
@@ -838,41 +851,38 @@ app.all('/proxy', async (req, res) => {
   return handleProxy(req, res, targetUrl);
 });
 
-// 兜底路由：把脱离 /p/ 的相对路径跳转自动还原并重定向回代理
+// 兜底路由：处理 /p/<编码>/子路径 与相对路径跳转
 app.use((req, res) => {
   if (req.path === '/' || req.path === '/favicon.ico') {
     return res.status(404).send('Not Found');
   }
 
   let baseTarget = '';
-  const referer = req.headers.referer;
-  if (referer) {
-    try {
-      const refUrl = new URL(referer);
-      if (refUrl.host === req.headers.host) {
-        if (refUrl.pathname.startsWith(PROXY_PREFIX)) {
-          const enc = refUrl.pathname.slice(PROXY_PREFIX.length).split('/')[0];
-          baseTarget = decodeTarget(enc) || '';
-        } else if (refUrl.pathname === '/proxy') {
-          const raw = extractRawUrlParam(refUrl.pathname + refUrl.search);
-          if (raw) baseTarget = normalizeUrl(raw);
-        }
+  let relPath = req.originalUrl;
+
+  if (req.originalUrl.startsWith(PROXY_PREFIX)) {
+    const rest = req.originalUrl.slice(PROXY_PREFIX.length);
+    const sepIdx = rest.search(/[/?#]/);
+    if (sepIdx !== -1) {
+      const decodedBase = decodeTarget(rest.slice(0, sepIdx));
+      if (decodedBase) {
+        baseTarget = decodedBase;
+        relPath = rest.slice(sepIdx);
       }
-    } catch {}
+    }
   }
 
+  if (!baseTarget && req.headers.referer) {
+    baseTarget = extractProxyTargetFromUrl(req.headers.referer, req.headers.host);
+  }
   if (!baseTarget) {
     const lastCookie = getCookie(req, '__proxy_last');
     if (lastCookie) baseTarget = decodeTarget(lastCookie) || '';
   }
 
   if (!baseTarget) {
+    console.log(`[FALLBACK 404] ${req.originalUrl} (no base)`);
     return res.status(404).send('未找到对应的代理地址，请返回首页重新输入网址打开。');
-  }
-
-  let relPath = req.originalUrl;
-  if (relPath.startsWith(PROXY_PREFIX)) {
-    relPath = relPath.slice(PROXY_PREFIX.length);
   }
 
   try {
@@ -880,6 +890,7 @@ app.use((req, res) => {
     if (!/^https?:\/\//i.test(resolved)) {
       return res.status(400).send('不支持的协议');
     }
+    console.log(`[FALLBACK 307] ${req.originalUrl} -> ${resolved}`);
     return res.redirect(307, `${PROXY_PREFIX}${encodeTarget(resolved)}`);
   } catch {
     return res.status(404).send('地址解析失败，请返回首页重新输入网址打开。');
