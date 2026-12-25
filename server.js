@@ -1,198 +1,296 @@
 const express = require('express');
-const { Readable } = require('stream');
+const cheerio = require('cheerio');
+const dns = require('dns').promises;
+const net = require('net');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const PROXY_PREFIX = '/proxy?url=';
 
-// 解析表单和常见请求体，方便代理 POST 请求
-app.use(express.raw({ type: '*/*', limit: '10mb' }));
+// 接收原始请求体，便于完整转发 POST/PUT 等数据
+app.use(express.raw({ type: '*/*', limit: '20mb' }));
 
-// 基础安全校验：仅允许公网 http/https 地址
-function isSafeUrl(rawUrl) {
-  try {
-    const u = new URL(rawUrl);
-    if (!['http:', 'https:'].includes(u.protocol)) return false;
-    const host = u.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '0.0.0.0' ||
-      host === '[::1]' ||
-      host.startsWith('127.') ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
-    ) {
-      return false;
-    }
-    return true;
-  } catch {
+// 允许跨域调用（按需使用）
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,HEAD,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
+// 基础 SSRF 防护：拦截本地及内网 IP，避免代理被滥用访问内部服务
+function isPrivateIp(ip) {
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
     return false;
   }
+  if (net.isIPv6(ip)) {
+    const lower = ip.toLowerCase();
+    if (lower === '::1' || lower === '::') return true;
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
+    if (lower.startsWith('fe80:')) return true;
+    if (lower.startsWith('::ffff:')) {
+      const mapped = lower.slice(7);
+      if (net.isIPv4(mapped)) return isPrivateIp(mapped);
+    }
+    return false;
+  }
+  return true;
 }
 
-// 把任意相对/绝对 URL 转为走 /fetch 的代理 URL
+function normalizeUrl(raw) {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) throw new Error('请输入目标网址');
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  return new URL(withProto).toString();
+}
+
+async function assertSafeUrl(rawUrl) {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('仅支持 http:// 或 https:// 协议');
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(hostname)) {
+    if (isPrivateIp(hostname)) {
+      throw new Error('禁止访问本地或内网 IP 地址');
+    }
+  } else {
+    const records = await dns.lookup(hostname, { all: true });
+    if (!records.length) throw new Error('域名解析失败');
+    for (const r of records) {
+      if (isPrivateIp(r.address)) {
+        throw new Error('目标域名解析到了内网地址，已拦截');
+      }
+    }
+  }
+  return parsed;
+}
+
 function toProxyUrl(raw, baseUrl) {
-  if (!raw) return raw;
+  if (!raw || typeof raw !== 'string') return raw;
   const trimmed = raw.trim();
   if (
-    trimmed === '' ||
+    !trimmed ||
     trimmed.startsWith('#') ||
-    trimmed.startsWith('/fetch?url=') ||
-    /^(data:|blob:|javascript:|mailto:|tel:|about:)/i.test(trimmed)
+    trimmed.startsWith(PROXY_PREFIX) ||
+    /^(javascript|mailto|tel|data|blob):/i.test(trimmed)
   ) {
-    return trimmed;
+    return raw;
   }
   try {
-    const abs = new URL(trimmed, baseUrl).href;
-    if (!/^https?:\/\//i.test(abs)) return trimmed;
-    return '/fetch?url=' + encodeURIComponent(abs);
+    const abs = new URL(trimmed, baseUrl).toString();
+    if (!/^https?:\/\//i.test(abs)) return raw;
+    return `${PROXY_PREFIX}${encodeURIComponent(abs)}`;
   } catch {
-    return trimmed;
+    return raw;
   }
 }
 
-// 重写 srcset 属性
 function rewriteSrcset(srcset, baseUrl) {
+  if (!srcset) return srcset;
   return srcset
     .split(',')
     .map((part) => {
       const trimmed = part.trim();
       if (!trimmed) return '';
-      const spaceIdx = trimmed.search(/\s/);
-      if (spaceIdx === -1) return toProxyUrl(trimmed, baseUrl);
-      const url = trimmed.slice(0, spaceIdx);
-      const descriptor = trimmed.slice(spaceIdx);
-      return toProxyUrl(url, baseUrl) + descriptor;
+      const idx = trimmed.search(/\s/);
+      if (idx === -1) return toProxyUrl(trimmed, baseUrl);
+      return `${toProxyUrl(trimmed.slice(0, idx), baseUrl)}${trimmed.slice(idx)}`;
     })
     .join(', ');
 }
 
-// 重写 CSS 中的 url(...) 和 @import "..."
 function rewriteCss(css, baseUrl) {
-  css = css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (match, quote, url) => {
-    const proxied = toProxyUrl(url, baseUrl);
-    return `url(${quote}${proxied}${quote})`;
-  });
-  css = css.replace(/@import\s+(['"])([^'"]+)\1/gi, (match, quote, url) => {
-    const proxied = toProxyUrl(url, baseUrl);
-    return `@import ${quote}${proxied}${quote}`;
-  });
-  return css;
-}
-
-// 生成注入到目标网页 <head> 的前端拦截脚本
-function getInjectedScript(baseUrl) {
-  const safeBase = JSON.stringify(baseUrl);
-  return (
-    '<script data-proxy-injected="true">' +
-    '(function(){' +
-    'var BASE=' + safeBase + ';' +
-    'function px(u){' +
-    'if(!u||typeof u!=="string")return u;' +
-    'var t=u.trim();' +
-    'if(!t||t[0]==="#"||t.indexOf("/fetch?url=")===0||/^(data:|blob:|javascript:|mailto:|tel:|about:)/i.test(t))return u;' +
-    'try{' +
-    'var full=new URL(t,BASE).href;' +
-    'if(!/^https?:\\/\\//i.test(full))return u;' +
-    'return "/fetch?url="+encodeURIComponent(full);' +
-    '}catch(e){return u;}' +
-    '}' +
-    // 拦截 fetch
-    'var origFetch=window.fetch;' +
-    'if(origFetch){' +
-    'window.fetch=function(input,init){' +
-    'try{' +
-    'if(typeof input==="string"){input=px(input);}' +
-    'else if(input instanceof URL){input=px(input.href);}' +
-    'else if(input&&typeof input.url==="string"){input=new Request(px(input.url),input);}' +
-    '}catch(e){}' +
-    'return origFetch.call(this,input,init);' +
-    '};' +
-    '}' +
-    // 拦截 XMLHttpRequest
-    'var origOpen=XMLHttpRequest.prototype.open;' +
-    'XMLHttpRequest.prototype.open=function(method,url){' +
-    'var args=Array.prototype.slice.call(arguments);' +
-    'if(typeof url==="string"){args[1]=px(url);}' +
-    'return origOpen.apply(this,args);' +
-    '};' +
-    // 拦截 window.open
-    'var origWinOpen=window.open;' +
-    'window.open=function(url,target,features){' +
-    'if(typeof url==="string"){url=px(url);}' +
-    'return origWinOpen.call(this,url,target,features);' +
-    '};' +
-    // 拦截点击 <a> 标签，防止动态链接跳出代理
-    'document.addEventListener("click",function(e){' +
-    'var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;' +
-    'if(!a)return;' +
-    'var raw=a.getAttribute("href");' +
-    'if(!raw||raw[0]==="#"||raw.indexOf("/fetch?url=")===0)return;' +
-    'if(/^(javascript:|mailto:|tel:)/i.test(raw))return;' +
-    'a.setAttribute("href",px(raw));' +
-    '},true);' +
-    // 拦截表单提交
-    'document.addEventListener("submit",function(e){' +
-    'var f=e.target;' +
-    'if(!f||!f.getAttribute)return;' +
-    'var action=f.getAttribute("action")||BASE;' +
-    'if(action.indexOf("/fetch?url=")===0)return;' +
-    'f.setAttribute("action",px(action));' +
-    '},true);' +
-    '})();' +
-    '</script>'
+  if (!css) return css;
+  let out = css.replace(
+    /@import\s+(["'])([^"']+)\1/gi,
+    (_, quote, url) => `@import ${quote}${toProxyUrl(url, baseUrl)}${quote}`
   );
+  out = out.replace(
+    /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi,
+    (_, quote, url) => `url(${quote}${toProxyUrl(url, baseUrl)}${quote})`
+  );
+  return out;
 }
 
-// 重写 HTML 内容
-function rewriteHtml(html, baseUrl) {
-  // 去掉可能影响代理的 <base> 和 meta CSP / X-Frame-Options
-  html = html.replace(/<base\b[^>]*>/gi, '');
-  html = html.replace(/<meta[^>]+http-equiv\s*=\s*['"]?(content-security-policy|refresh)['"]?[^>]*>/gi, '');
+function decodeHtml(buffer, contentType) {
+  let charset = 'utf-8';
+  const match = contentType.match(/charset=([^\s;]+)/i);
+  if (match) {
+    charset = match[1].replace(/['"]/g, '').trim().toLowerCase();
+  }
+  try {
+    return new TextDecoder(charset).decode(buffer);
+  } catch {
+    return buffer.toString('utf8');
+  }
+}
+
+function rewriteHtml(html, targetUrl) {
+  const $ = cheerio.load(html);
+
+  // 如果存在 <base>，先以其作为相对路径基准，再移除它避免冲突
+  let effectiveBase = targetUrl;
+  const baseHref = $('base[href]').first().attr('href');
+  if (baseHref) {
+    try {
+      effectiveBase = new URL(baseHref, targetUrl).toString();
+    } catch {}
+  }
+  $('base').remove();
+
+  // 更新 meta charset 与处理 CSP/meta refresh
+  $('meta[charset]').attr('charset', 'utf-8');
+  $('meta[http-equiv]').each((_, el) => {
+    const equiv = ($(el).attr('http-equiv') || '').toLowerCase();
+    if (equiv === 'content-security-policy') {
+      $(el).remove();
+    } else if (equiv === 'content-type') {
+      $(el).attr('content', 'text/html; charset=utf-8');
+    } else if (equiv === 'refresh') {
+      const content = $(el).attr('content');
+      if (content) {
+        const m = content.match(/^(\s*\d+\s*;\s*url\s*=\s*)(.+)$/i);
+        if (m) {
+          const rawUrl = m[2].trim().replace(/^['"]|['"]$/g, '');
+          $(el).attr('content', `${m[1]}${toProxyUrl(rawUrl, effectiveBase)}`);
+        }
+      }
+    }
+  });
 
   // 重写常见 URL 属性
-  html = html.replace(
-    /\b(href|src|action|poster|data-src)\s*=\s*(['"])([^'"]*)\2/gi,
-    (match, attr, quote, val) => {
-      return `${attr}=${quote}${toProxyUrl(val, baseUrl)}${quote}`;
-    }
-  );
+  const urlAttrs = [
+    ['a[href], area[href], link[href]', 'href'],
+    ['img[src], script[src], iframe[src], source[src], audio[src], video[src], embed[src]', 'src'],
+    ['object[data]', 'data'],
+    ['form[action]', 'action'],
+    ['img[data-src], source[data-src]', 'data-src'],
+    ['video[poster]', 'poster'],
+  ];
 
-  // 重写 srcset
-  html = html.replace(
-    /\b(srcset)\s*=\s*(['"])([^'"]*)\2/gi,
-    (match, attr, quote, val) => {
-      return `${attr}=${quote}${rewriteSrcset(val, baseUrl)}${quote}`;
-    }
-  );
-
-  // 重写内联 <style> 里的 url(...)
-  html = html.replace(
-    /(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi,
-    (match, open, css, close) => open + rewriteCss(css, baseUrl) + close
-  );
-
-  // 重写行内 style="..." 里的 url(...)
-  html = html.replace(
-    /\bstyle\s*=\s*(['"])([^'"]*)\1/gi,
-    (match, quote, css) => `style=${quote}${rewriteCss(css, baseUrl)}${quote}`
-  );
-
-  // 在 <head> 最前面注入前端拦截脚本
-  const injected = getInjectedScript(baseUrl);
-  if (/<head[^>]*>/i.test(html)) {
-    html = html.replace(/<head[^>]*>/i, (m) => m + injected);
-  } else if (/<html[^>]*>/i.test(html)) {
-    html = html.replace(/<html[^>]*>/i, (m) => m + '<head>' + injected + '</head>');
-  } else {
-    html = injected + html;
+  for (const [selector, attr] of urlAttrs) {
+    $(selector).each((_, el) => {
+      const val = $(el).attr(attr);
+      if (val) $(el).attr(attr, toProxyUrl(val, effectiveBase));
+    });
   }
 
-  return html;
+  // 重写 srcset
+  $('img[srcset], source[srcset]').each((_, el) => {
+    const val = $(el).attr('srcset');
+    if (val) $(el).attr('srcset', rewriteSrcset(val, effectiveBase));
+  });
+
+  // 移除 SRI 校验，防止代理资源被浏览器拦截
+  $('[integrity]').removeAttr('integrity');
+
+  // 重写内联 style 属性和 <style> 标签
+  $('[style]').each((_, el) => {
+    const style = $(el).attr('style');
+    if (style) $(el).attr('style', rewriteCss(style, effectiveBase));
+  });
+  $('style').each((_, el) => {
+    const css = $(el).text();
+    if (css) $(el).text(rewriteCss(css, effectiveBase));
+  });
+
+  // 注入轻量脚本，拦截动态 fetch / XHR / window.open 以及 GET 表单提交
+  const safeBaseJson = JSON.stringify(effectiveBase).replace(/</g, '\\u003c');
+  const injectScript = `<script>
+(function() {
+  var BASE = ${safeBaseJson};
+  var PREFIX = '${PROXY_PREFIX}';
+
+  function wrap(u) {
+    if (u == null) return u;
+    var s = String(u).trim();
+    if (!s || s.startsWith('#') || s.startsWith(PREFIX) || /^(javascript|mailto|tel|data|blob):/i.test(s)) {
+      return u;
+    }
+    try {
+      var abs = new URL(s, BASE).toString();
+      if (/^https?:\\/\\//i.test(abs)) {
+        return PREFIX + encodeURIComponent(abs);
+      }
+    } catch (e) {}
+    return u;
+  }
+
+  var origFetch = window.fetch;
+  if (origFetch) {
+    window.fetch = function(input, init) {
+      if (typeof input === 'string' || input instanceof URL) {
+        return origFetch.call(this, wrap(input), init);
+      }
+      if (input && typeof input === 'object' && input.url) {
+        try {
+          var wrappedUrl = wrap(input.url);
+          if (wrappedUrl !== input.url) {
+            return origFetch.call(this, new Request(wrappedUrl, input), init);
+          }
+        } catch (e) {}
+      }
+      return origFetch.call(this, input, init);
+    };
+  }
+
+  var origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(method, url) {
+    var args = Array.prototype.slice.call(arguments);
+    args[1] = wrap(url);
+    return origOpen.apply(this, args);
+  };
+
+  var origWinOpen = window.open;
+  window.open = function(url, target, features) {
+    return origWinOpen.call(this, wrap(url), target, features);
+  };
+
+  document.addEventListener('submit', function(e) {
+    var form = e.target;
+    if (!form || form.tagName !== 'FORM') return;
+    var method = (form.getAttribute('method') || 'GET').toUpperCase();
+    if (method !== 'GET') return;
+    e.preventDefault();
+    var action = form.getAttribute('action') || BASE;
+    if (action.startsWith(PREFIX)) {
+      try {
+        action = decodeURIComponent(action.slice(PREFIX.length));
+      } catch (err) {}
+    }
+    try {
+      var target = new URL(action, BASE);
+      target.search = '';
+      var fd = new FormData(form);
+      fd.forEach(function(val, key) {
+        target.searchParams.append(key, String(val));
+      });
+      window.location.href = PREFIX + encodeURIComponent(target.toString());
+    } catch (err) {}
+  }, true);
+})();
+</script>`;
+
+  if ($('head').length) {
+    $('head').prepend(injectScript);
+  } else {
+    $.root().prepend(injectScript);
+  }
+
+  return $.html();
 }
 
-// 首页：输入网址后在新标签页打开代理结果
+// 首页输入界面
 app.get('/', (req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(`<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -200,143 +298,194 @@ app.get('/', (req, res) => {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>简易网页代理</title>
   <style>
+    * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: system-ui, -apple-system, sans-serif;
-      display: flex;
-      justify-content: center;
-      align-items: center;
       min-height: 100vh;
-      background: #111827;
-      color: #f9fafb;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #0f172a;
+      color: #f8fafc;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
     .card {
-      width: 90%;
-      max-width: 540px;
+      width: min(92vw, 560px);
+      background: #1e293b;
       padding: 28px;
-      border-radius: 12px;
-      background: #1f2937;
-      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.35);
-      text-align: center;
+      border-radius: 16px;
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.35);
     }
-    h1 { margin: 0 0 18px; font-size: 20px; font-weight: 600; }
-    form { display: flex; gap: 8px; }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    p { margin: 0 0 20px; color: #94a3b8; font-size: 14px; }
+    form { display: flex; gap: 10px; }
     input {
       flex: 1;
-      padding: 10px 14px;
-      border-radius: 8px;
-      border: 1px solid #374151;
-      background: #111827;
-      color: #fff;
-      font-size: 14px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 15px;
       outline: none;
     }
-    input:focus { border-color: #3b82f6; }
+    input:focus { border-color: #38bdf8; }
     button {
-      padding: 10px 18px;
-      border-radius: 8px;
+      padding: 12px 20px;
       border: none;
-      background: #2563eb;
+      border-radius: 10px;
+      background: #0ea5e9;
       color: #fff;
+      font-size: 15px;
+      font-weight: 600;
       cursor: pointer;
-      font-size: 14px;
-      white-space: nowrap;
     }
-    button:hover { background: #1d4ed8; }
-    p { margin: 14px 0 0; font-size: 12px; color: #9ca3af; }
+    button:hover { background: #0284c7; }
+    .tip { margin-top: 14px; font-size: 12px; color: #64748b; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h1>网页代理</h1>
-    <form id="proxyForm">
-      <input id="urlInput" type="text" placeholder="输入网址，例如 https://example.com" required />
-      <button type="submit">新标签页打开</button>
+    <h1>简易网页代理</h1>
+    <p>输入要访问的网址，将通过服务器代理转发并打开。</p>
+    <form action="/proxy" method="GET">
+      <input type="text" name="url" placeholder="例如: https://example.com" required autofocus />
+      <button type="submit">访问</button>
     </form>
-    <p>已启用服务端 URL 重写与前端 fetch/XHR/跳转拦截</p>
+    <div class="tip">直接调用接口格式：<code>/proxy?url=https%3A%2F%2Fexample.com</code></div>
   </div>
-  <script>
-    const form = document.getElementById('proxyForm');
-    const input = document.getElementById('urlInput');
-    form.addEventListener('submit', (e) => {
-      e.preventDefault();
-      let url = input.value.trim();
-      if (!/^https?:\\/\\//i.test(url)) url = 'https://' + url;
-      window.open('/fetch?url=' + encodeURIComponent(url), '_blank', 'noopener,noreferrer');
-    });
-  </script>
 </body>
 </html>`);
 });
 
-// 核心代理路由（支持 GET / POST / PUT / DELETE 等）
-app.all('/fetch', async (req, res) => {
-  const targetUrl = req.query.url;
-  if (!targetUrl || !isSafeUrl(targetUrl)) {
-    return res.status(400).send('无效或不允许访问的网址');
+const SKIP_REQ_HEADERS = new Set([
+  'host',
+  'connection',
+  'keep-alive',
+  'content-length',
+  'accept-encoding',
+  'transfer-encoding',
+  'upgrade',
+  'proxy-connection',
+  'sec-fetch-site',
+  'sec-fetch-mode',
+  'sec-fetch-dest',
+  'sec-fetch-user',
+]);
+
+const SKIP_RES_HEADERS = new Set([
+  'content-encoding',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'keep-alive',
+  'content-security-policy',
+  'content-security-policy-report-only',
+  'x-frame-options',
+  'strict-transport-security',
+  'cross-origin-opener-policy',
+  'cross-origin-embedder-policy',
+  'cross-origin-resource-policy',
+  'set-cookie',
+]);
+
+// 核心代理路由
+app.all('/proxy', async (req, res) => {
+  let targetUrl;
+  let parsedUrl;
+  try {
+    targetUrl = normalizeUrl(req.query.url);
+    parsedUrl = await assertSafeUrl(targetUrl);
+  } catch (err) {
+    return res.status(400).send(`请求地址无效: ${err.message}`);
   }
 
+  const upstreamHeaders = {};
+  for (const [key, val] of Object.entries(req.headers)) {
+    const lower = key.toLowerCase();
+    if (SKIP_REQ_HEADERS.has(lower) || val === undefined) continue;
+    upstreamHeaders[key] = Array.isArray(val) ? val.join(', ') : val;
+  }
+
+  const method = req.method.toUpperCase();
+  const hasBody = method !== 'GET' && method !== 'HEAD';
+  if (hasBody || req.headers.origin) {
+    upstreamHeaders['origin'] = parsedUrl.origin;
+  }
+  upstreamHeaders['referer'] = `${parsedUrl.origin}/`;
+
+  const body =
+    hasBody && Buffer.isBuffer(req.body) && req.body.length > 0 ? req.body : undefined;
+
   try {
-    const parsedTarget = new URL(targetUrl);
-    const forwardHeaders = {
-      'User-Agent': req.headers['user-agent'] || 'Mozilla/5.0',
-      Accept: req.headers['accept'] || '*/*',
-      'Accept-Language': req.headers['accept-language'] || 'zh-CN,zh;q=0.9,en;q=0.8',
-      Referer: parsedTarget.origin + '/',
-    };
-    if (req.headers['content-type']) {
-      forwardHeaders['Content-Type'] = req.headers['content-type'];
+    const upstreamRes = await fetch(targetUrl, {
+      method,
+      headers: upstreamHeaders,
+      body,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(20000),
+    });
+
+    // 处理 3xx 重定向，保持继续走代理
+    const location = upstreamRes.headers.get('location');
+    if (upstreamRes.status >= 300 && upstreamRes.status < 400 && location) {
+      res.status(upstreamRes.status);
+      res.setHeader('Location', toProxyUrl(location, targetUrl));
+      return res.end();
     }
 
-    const fetchOptions = {
-      method: req.method,
-      headers: forwardHeaders,
-      redirect: 'manual', // 手动处理重定向，确保跳转后依然走代理
-    };
+    // 透传安全的响应头
+    upstreamRes.headers.forEach((value, key) => {
+      if (!SKIP_RES_HEADERS.has(key.toLowerCase())) {
+        res.setHeader(key, value);
+      }
+    });
 
-    if (!['GET', 'HEAD'].includes(req.method) && req.body && req.body.length > 0) {
-      fetchOptions.body = req.body;
+    // 重写 Cookie 属性以便本地 HTTP 环境正常接收
+    const rawCookies =
+      typeof upstreamRes.headers.getSetCookie === 'function'
+        ? upstreamRes.headers.getSetCookie()
+        : upstreamRes.headers.get('set-cookie')
+          ? [upstreamRes.headers.get('set-cookie')]
+          : [];
+    if (rawCookies.length) {
+      const rewrittenCookies = rawCookies.map((c) =>
+        c
+          .replace(/;\s*Domain=[^;]*/gi, '')
+          .replace(/;\s*Secure\b/gi, '')
+          .replace(/;\s*SameSite=None\b/gi, '; SameSite=Lax')
+          .replace(/;\s*Path=[^;]*/gi, '; Path=/proxy')
+      );
+      res.setHeader('Set-Cookie', rewrittenCookies);
     }
 
-    const response = await fetch(targetUrl, fetchOptions);
-
-    // 处理 3xx 重定向
-    const location = response.headers.get('location');
-    if (location && response.status >= 300 && response.status < 400) {
-      const nextUrl = new URL(location, targetUrl).href;
-      return res.redirect(response.status, '/fetch?url=' + encodeURIComponent(nextUrl));
+    const status = upstreamRes.status;
+    if (method === 'HEAD' || status === 204 || status === 304) {
+      return res.status(status).end();
     }
 
-    const contentType = response.headers.get('content-type') || 'application/octet-stream';
-    res.status(response.status);
-    res.setHeader('Content-Type', contentType);
-    // 允许跨域读取并移除限制嵌入的头
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
+    const buffer = Buffer.from(await upstreamRes.arrayBuffer());
 
+    res.status(status);
     if (contentType.includes('text/html')) {
-      const html = await response.text();
-      return res.send(rewriteHtml(html, targetUrl));
+      const html = decodeHtml(buffer, contentType);
+      const rewritten = rewriteHtml(html, targetUrl);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.send(rewritten);
     }
-
     if (contentType.includes('text/css')) {
-      const css = await response.text();
+      const css = buffer.toString('utf8');
+      res.setHeader('Content-Type', 'text/css; charset=utf-8');
       return res.send(rewriteCss(css, targetUrl));
     }
 
-    // 其他资源（JS、图片、字体、音视频等）直接流式转发，节省内存并提升速度
-    if (response.body) {
-      Readable.fromWeb(response.body).pipe(res);
-    } else {
-      res.end();
-    }
+    return res.send(buffer);
   } catch (err) {
-    console.error('代理请求失败:', targetUrl, err.message);
-    if (!res.headersSent) {
-      res.status(502).send('连接目标网站失败：' + err.message);
-    }
+    return res.status(502).send(`代理请求失败: ${err.message}`);
   }
 });
 
 app.listen(PORT, () => {
-  console.log(`代理服务已启动，端口：${PORT}`);
+  console.log(`网页代理已启动: http://localhost:${PORT}`);
 });
